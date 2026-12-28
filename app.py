@@ -18,6 +18,8 @@ from accounts import register_instructor, authenticate_instructor, secret_matche
 from inputs import export_safe, parse_key, pdf_pages, read_roster, roster_records
 from omr import CHOICES, annotate, calibration, builtin_calibration, decode_image, read_scan, score
 from studio_template import FORM_ID, PDF_PATH
+from reports import grade_summary, question_report, detailed_grade_row, individual_report_rows
+from insights_ui import render_assessment_insights
 
 st.set_page_config(page_title='BubbleSheet Studio', page_icon='📝', layout='wide')
 st.markdown('''<style>
@@ -578,27 +580,42 @@ def results_page(db):
     a,b,d,e=st.columns(4)
     a.metric('Graded',len(grades)); b.metric('Not graded',len(pending)); d.metric('Roster size',len(roster)); e.metric('Average',f"{sum(g['percent'] for g in grades)/len(grades):.1f}%" if grades else '—')
     if grades:
-        summary=[]; details=[]
-        for g in grades:
-            base={'Student ID':g['student_id'],'Student':g['student_name'],'Version':g['version'],'Total Score':g['score'],'Max Points':g['max_points'],'Percent':g['percent']}
-            summary.append(base)
-            details.append({**base,**{f'Q{i+1}':val for i,val in enumerate(g['correctness'])},**{f'Answer {i+1}':val or '' for i,val in enumerate(g['answers'])}})
-        sf=pd.DataFrame(summary); df=pd.DataFrame(details)
+        render_assessment_insights(grades,exam,len(pending))
+        st.subheader('Grade reports & exports')
+        summary=[grade_summary(g) for g in grades]
+        details=[detailed_grade_row(g,exam) for g in grades]
+        question_rows=[row for g in grades for row in individual_report_rows(g,exam)]
+        sf=pd.DataFrame(summary); df=pd.DataFrame(details); long_df=pd.DataFrame(question_rows)
         st.dataframe(sf,hide_index=True,use_container_width=True)
         name=re.sub(r'[^a-zA-Z0-9_-]+','_',exam['title']).strip('_') or 'assessment'
-        safe_df=df.map(export_safe)
-        safe_sf=sf.map(export_safe)
-        x,y=st.columns(2)
-        x.download_button('Download grade summary CSV',safe_sf.to_csv(index=False).encode('utf-8-sig'),file_name=f'{name}_grade_summary.csv',mime='text/csv')
-        y.download_button('Download detailed CSV',safe_df.to_csv(index=False).encode('utf-8-sig'),file_name=f'{name}_detailed_grades.csv',mime='text/csv')
-        st.subheader('Item analysis')
-        item=[{'Question':i+1,'Correct (%)':round(100*sum(g['correctness'][i] for g in grades)/len(grades),1)} for i in range(exam['question_count'])]
-        st.bar_chart(pd.DataFrame(item).set_index('Question'))
-        with st.expander('Inspect a saved grade'):
-            g=st.selectbox('Student',list(records),format_func=lambda s:f'{records[s]["student_name"]} · {s}',key='inspect_'+str(exam['_id']))
-            r=records[g]
-            st.caption(f"Version {r['version']} · {r['source_name']} · {'Manual entry' if r['manual_entry'] else 'Automatic detection with review'}")
-            st.dataframe(pd.DataFrame({'Question':range(1,len(r['answers'])+1),'Detected':[a or 'Blank' for a in r['automatic_answers']],'Reviewed':[a or 'Blank' for a in r['answers']],'Key':r['answer_key'],'Correct':r['correctness'],'Flagged':r['low_confidence']}),hide_index=True,use_container_width=True)
+        def csv_bytes(frame):return frame.map(export_safe).to_csv(index=False).encode('utf-8-sig')
+        x,y,z=st.columns(3)
+        x.download_button('Download grade summary CSV',csv_bytes(sf),file_name=f'{name}_grade_summary.csv',mime='text/csv')
+        y.download_button('Download detailed CSV',csv_bytes(df),file_name=f'{name}_detailed_grades.csv',mime='text/csv',help='One row per student, with adjacent Response, Answer and Points columns for every question.')
+        z.download_button('Download question-by-question CSV',csv_bytes(long_df),file_name=f'{name}_question_report.csv',mime='text/csv',help='One row per student per question, including the reviewed response, correct answer and points earned.')
+        st.subheader('Student report')
+        student_id=st.selectbox('Student',list(records),format_func=lambda s:f'{records[s]["student_name"]} · {s}',key='inspect_'+str(exam['_id']))
+        r=records[student_id]
+        st.caption(f"{r['student_name']} · {exam['title']} · Version {r['version']} · {r.get('source_name','Saved response sheet')}")
+        p,q,v=st.columns(3)
+        p.metric('Total points',f"{r['score']}/{r['max_points']}")
+        q.metric('Percent',f"{r['percent']:.2f}%")
+        v.metric('Questions',r['max_points'])
+        rows=question_report(r,exam)
+        student_frame=pd.DataFrame(rows,columns=['Question','Response','Answer','Points'])
+        st.dataframe(student_frame,hide_index=True,use_container_width=True,column_config={
+            'Question':st.column_config.NumberColumn('Question',format='%d'),
+            'Response':st.column_config.TextColumn('Response',help='Final response after instructor review.'),
+            'Answer':st.column_config.TextColumn('Answer',help='Correct answer for the stored test version.'),
+            'Points':st.column_config.NumberColumn('Points',format='%d',help='Points earned: 1 for correct, 0 for incorrect or blank.')})
+        if any(row['Answer']=='Unavailable' or row['Response']=='Unavailable' or row['Points'] is None for row in rows):
+            st.warning('Some question-level information is unavailable in the saved record. No missing points were assumed or recalculated.')
+        safe_id=re.sub(r'[^a-zA-Z0-9_-]+','_',str(student_id)).strip('_')[:80] or 'student'
+        st.download_button('Download this student report CSV',csv_bytes(pd.DataFrame(individual_report_rows(r,exam))),file_name=f'{name}_{safe_id}_question_report.csv',mime='text/csv')
+        with st.expander('Automatic detection details'):
+            n=len(rows); detected=r.get('automatic_answers') or []; flags=r.get('low_confidence') or []
+            st.caption('Original machine detection and review flags. The report above uses the final reviewed responses.')
+            st.dataframe(pd.DataFrame({'Question':range(1,n+1),'Detected':[(detected[i] or 'Blank') if i<len(detected) else 'Unavailable' for i in range(n)],'Review flag':[flags[i] if i<len(flags) else None for i in range(n)]}),hide_index=True,use_container_width=True)
     else: st.info('No reviewed grades have been saved for this assessment.')
     with st.expander(f'Not yet graded ({len(pending)})',expanded=bool(pending) and not grades):
         if pending: st.dataframe(pd.DataFrame([{'Student ID':s['student_id'],'Student':s['name']} for s in pending]),hide_index=True,use_container_width=True)

@@ -89,7 +89,22 @@ Upload multiple images or a PDF with one response sheet per page. Load the batch
 
 ### 4. Results & export
 
-Select the course and assessment. See grades, ungraded students, the class mean, and question-by-question accuracy. The grade summary CSV includes student ID, name, version, total score, maximum points, and percent. The detailed CSV also contains Q1–QN correctness (1/0) and the selected answers. Inspect a saved student's automatic and reviewed responses. These are standard CSV files, not a guaranteed Canvas gradebook-import schema; map them to your own LMS export format if required.
+Select the course and assessment. See grades, ungraded students, the class mean, and question-by-question accuracy. The grade summary CSV includes student ID, name, version, total score, maximum points, and percent. The detailed CSV contains grouped `Q1 Response`, `Q1 Answer`, `Q1 Points`, `Q2 Response`, `Q2 Answer`, `Q2 Points`, etc. A separate question-by-question CSV has one row per student per question. Select a student to view or download an individual question report containing Question, Response, Answer, Points, and overall grade information. Reports use the final reviewed response and the saved key for that student’s test version, not the automatically detected response; blank marks appear as `Blank`. Each question is worth one point (1 if correct, 0 if incorrect/blank). Original detection and review flags are available in a separate expander. These are standard CSV files, not a guaranteed Canvas gradebook-import schema; map them to your own LMS export format if required.
+
+
+#### Interactive assessment insights
+
+In Results & export, choose a course and assessment. The dashboard includes class mean, median, score standard deviation, score distribution, and KR-20 internal consistency. Select a version or pool by position. If versions change the question order/content, use the version filter; pooling question positions is meaningful only for aligned items. The app does not infer a shared item identity across differently ordered tests. All analyses use saved grades, final reviewed responses and stored points. Roster students whose grades have not yet been saved are excluded; a reviewed blank is a not-attempted response, and incomplete records are shown separately as unavailable.
+
+Click a bar in the stacked question chart or a row in the item-statistics table, or use **Question to inspect**. Each question has live Correct, Incorrect, Not attempted and (if necessary) Unavailable student groups, response/key/points, exam score and score on other items. Download the selected question’s student groups or the full assessment’s item statistics CSV. Use results to plan follow-up review or identify common misconceptions; names remain visible only within the instructor’s own course.
+
+- **Item difficulty / facility:** proportion correct out of all valid reviewed sheets, including reviewed blanks. Heuristic labels are hard (<30%), moderate (30% to under 80%) and easy (80% or more). Also displays accuracy among attempts, omission rate and 95% Wilson interval.
+- **Corrected point-biserial:** correlation of the item's stored binary score with total points on every other item, avoiding part–whole correlation. Requires at least five valid pairs with variation in both scores. Negative discrimination warrants examination of the key/content or wording.
+- **Upper/lower discrimination:** difference in proportions correct between the upper and lower approximately 27% of performers ranked by other-question scores; include ties and suppress estimates if groups overlap or fewer than eight eligible students are available.
+- **Distractor analysis:** version-specific counts, share of valid responses and mean other-question percentage among students choosing each option A–E or blank; correct options and distractors are distinguished. A common wrong answer suggests an item to investigate, not proof of a misconception.
+- **KR-20:** binary-score internal consistency, estimated on the complete-response cohort with at least five students, at least two questions and nonzero total-score variance. View KR-20 with the selected question removed using the same cohort. Negative or unavailable values are possible. An estimate alone does not establish validity or justify deleting a question.
+
+Small cohorts are labeled exploratory. The application computes descriptive diagnostics, not automated grade changes, and does not infer mastery, detect cheating, or predict future performance. No database migration or additional secrets are needed for these analytics.
 
 ## Database layout
 

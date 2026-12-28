@@ -68,6 +68,10 @@ def test_review_and_save(monkeypatch):
     at.radio(key='navigation').set_value('Results & export').run()
     assert not at.exception
     assert next(x for x in at.metric if x.label=='Graded').value=='2'
+    reports=[x.value for x in at.dataframe if list(x.value.columns)==['Question','Response','Answer','Points']]
+    assert len(reports)==1 and len(reports[0])==10
+    assert list(reports[0]['Answer'])==list('ABCDEACBDE')
+    assert set(reports[0]['Points'].tolist()).issubset({0,1})
     next(x for x in at.button if x.label=='Sign out').click().run()
     assert not at.exception and not any(x.label=='Course' for x in at.selectbox)
 
