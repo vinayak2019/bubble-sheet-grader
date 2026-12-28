@@ -5,7 +5,8 @@ import pytest
 import mongomock
 from omr import calibration,read_scan,score
 from inputs import parse_key,read_roster,roster_records,export_safe,pdf_pages
-from database import configure,save_grade,upsert_roster
+from database import configure,save_grade,upsert_roster,create_course
+from accounts import register_instructor
 
 
 def encode(im):return cv2.imencode('.png',im)[1].tobytes()
@@ -69,16 +70,17 @@ def test_roster():
 
 def test_mongo_persistence_logic():
     db=configure(mongomock.MongoClient().grading)
-    c=db.courses.insert_one({'name':'CHEM 121','term':'Fall'}).inserted_id
-    upsert_roster(db,c,[{'student_id':'001','name':'Example','email':''}])
-    upsert_roster(db,c,[{'student_id':'001','name':'Updated Example','email':''}])
+    iid=register_instructor(db,'Instructor','test@example.edu','secure-test-password')
+    c=create_course(db,iid,'CHEM 121','Fall')
+    upsert_roster(db,c,[{'student_id':'001','name':'Example','email':''}],iid)
+    upsert_roster(db,c,[{'student_id':'001','name':'Updated Example','email':''}],iid)
     assert db.students.count_documents({'course_id':c})==1
     student=db.students.find_one({'course_id':c})
     eid=db.assessments.insert_one({'course_id':c,'title':'Quiz'}).inserted_id
     exam=db.assessments.find_one({'_id':eid})
-    save_grade(db,exam,student,'A',score(['A'],['A']))
-    with pytest.raises(ValueError):save_grade(db,exam,student,'A',score(['B'],['A']))
-    save_grade(db,exam,student,'A',score(['B'],['A']),replace=True)
+    save_grade(db,exam,student,'A',score(['A'],['A']),iid)
+    with pytest.raises(ValueError):save_grade(db,exam,student,'A',score(['B'],['A']),iid)
+    save_grade(db,exam,student,'A',score(['B'],['A']),iid,replace=True)
     assert db.grades.count_documents({})==1 and db.grades.find_one()['score']==0
 
 

@@ -1,17 +1,20 @@
 from __future__ import annotations
 import hashlib
-import hmac
 import os
 import re
+import time
 from pathlib import Path
 
 import cv2
 import pandas as pd
 import pymongo
 import streamlit as st
-from pymongo.errors import PyMongoError, DuplicateKeyError
+from pymongo.errors import (PyMongoError, DuplicateKeyError, ConfigurationError, InvalidURI,
+                            InvalidName, OperationFailure, ConnectionFailure, ServerSelectionTimeoutError)
 
-from database import configure, now, save_grade, upsert_roster
+from database import (configure, now, save_grade, upsert_roster, owned_courses, create_course,
+                      require_course, claim_legacy_courses, available_students, next_ungraded_index)
+from accounts import register_instructor, authenticate_instructor, secret_matches
 from inputs import export_safe, parse_key, pdf_pages, read_roster, roster_records
 from omr import CHOICES, annotate, calibration, decode_image, read_scan, score
 
@@ -31,40 +34,154 @@ def setting(name, default=''):
     except (FileNotFoundError, st.errors.StreamlitSecretNotFoundError): return default
 
 
-def authenticate():
-    expected=str(setting('INSTRUCTOR_PASSWORD'))
-    if len(expected)<12 or expected=='REPLACE_WITH_A_LONG_UNIQUE_PASSWORD':
-        st.error('Set INSTRUCTOR_PASSWORD to a strong password of at least 12 characters in Streamlit Secrets or environment variables.')
-        st.stop()
-    if not st.session_state.get('authenticated',False):
-        st.title('BubbleSheet Studio')
-        st.caption('Instructor workspace · roster management and bubble-sheet grading')
-        with st.form('login'):
-            pw=st.text_input('Instructor password',type='password')
+def authenticate(db):
+    """A fresh server-side session is required for each instructor."""
+    instructor_id=st.session_state.get('instructor_id')
+    if instructor_id is not None:
+        account=db.instructors.find_one({'_id':instructor_id,'active':True},{'credentials':0})
+        if account: return account
+        st.session_state.clear()
+    st.title('BubbleSheet Studio')
+    st.caption('Sign in to your private instructor workspace.')
+    mode=st.radio('Account',['Sign in','Create account'],horizontal=True,key='account_mode',label_visibility='collapsed')
+    if mode=='Sign in':
+        with st.form('login',clear_on_submit=True):
+            email=st.text_input('Email address',max_chars=254)
+            password=st.text_input('Password',type='password',max_chars=256)
             if st.form_submit_button('Sign in',type='primary'):
-                if hmac.compare_digest(pw.encode(),expected.encode()):
-                    st.session_state['authenticated']=True
+                if time.time()<st.session_state.get('login_retry_at',0):
+                    st.warning('Please wait briefly before trying again.')
+                else:
+                    user=authenticate_instructor(db,email,password)
+                    if user:
+                        st.session_state.clear()
+                        st.session_state['instructor_id']=user['_id']
+                        st.rerun()
+                    st.session_state['login_retry_at']=time.time()+2
+                    st.error('Incorrect email or password.')
+    else:
+        reg_code=str(setting('REGISTRATION_CODE'))
+        legacy=str(setting('INSTRUCTOR_PASSWORD'))
+        if len(reg_code)<12 or reg_code in ('REPLACE_WITH_A_LONG_UNIQUE_CODE','YOUR_REGISTRATION_CODE') or (legacy and secret_matches(reg_code,legacy)):
+            st.info('Account creation is closed. The app administrator must configure a distinct REGISTRATION_CODE (at least 12 characters) in Streamlit Secrets.')
+        else:
+            with st.form('register',clear_on_submit=True):
+                name=st.text_input('Full name',max_chars=120)
+                email=st.text_input('Email address',max_chars=254)
+                password=st.text_input('Choose a password',type='password',max_chars=256,help='At least 12 characters.')
+                confirm=st.text_input('Confirm password',type='password',max_chars=256)
+                invite=st.text_input('Instructor registration code',type='password',max_chars=256)
+                if st.form_submit_button('Create instructor account',type='primary'):
+                    if not secret_matches(invite,reg_code): st.error('Incorrect registration code.')
+                    elif password!=confirm: st.error('Passwords do not match.')
+                    else:
+                        try:
+                            iid=register_instructor(db,name,email,password)
+                            st.session_state.clear()
+                            st.session_state['instructor_id']=iid
+                            st.rerun()
+                        except ValueError as exc: st.error(str(exc))
+    st.stop()
+
+
+def legacy_migration(db, account):
+    """Legacy roster data is invisible until an authorized owner claims it."""
+    if not db.courses.count_documents({'instructor_id':None}): return
+    legacy=str(setting('INSTRUCTOR_PASSWORD'))
+    if len(legacy)<12 or legacy=='REPLACE_WITH_A_LONG_UNIQUE_PASSWORD': return
+    with st.expander('Import courses from the previous single-instructor version'):
+        st.caption('Only the original administrator should claim these courses. Existing rosters, assessments and grades stay attached to their original courses. Claim before creating duplicates.')
+        with st.form('legacy_claim',clear_on_submit=True):
+            pw=st.text_input('Previous shared instructor password',type='password',max_chars=256)
+            sure=st.checkbox('I am authorized to take ownership of the older course records.')
+            if st.form_submit_button('Claim older courses'):
+                if not sure: st.warning('Confirm authorization before claiming courses.')
+                elif not secret_matches(pw,legacy): st.error('Incorrect previous instructor password.')
+                else:
+                    claimed, conflicts=claim_legacy_courses(db,account['_id'])
+                    st.session_state['claim_notice']=f'Claimed {claimed} older course(s). {conflicts} same-name conflicts remain unassigned.'
                     st.rerun()
-                st.error('Incorrect password.')
-        st.stop()
+
+
+class MongoStartupError(Exception):
+    """Only expose a predefined, credential-free diagnosis to the UI."""
+    def __init__(self, stage, code, explanation):
+        self.stage=stage
+        self.code=code
+        self.explanation=explanation
+        super().__init__(f'{stage} · {code}: {explanation}')
+
+
+def diagnose_mongo_error(exc, stage):
+    # Inspect server errors locally to categorize them. Never display or log raw
+    # exception text: it can contain hosts, user names, connection data or records.
+    raw=str(exc).lower()
+    code=getattr(exc,'code',None)
+    if isinstance(exc, InvalidName) or stage=='Select database':
+        result=('MONGO-DB-NAME','MONGODB_DATABASE is invalid. Use a simple database name such as bubble_grading.')
+    elif isinstance(exc, InvalidURI) or (stage=='Read connection URI' and isinstance(exc,ValueError)):
+        result=('MONGO-URI','The connection URI is not valid. Copy the Drivers connection string from Atlas, replace its password placeholder, and URL-encode special characters in the username/password.')
+    elif isinstance(exc, OperationFailure) and (code==18 or 'authentication failed' in raw or 'bad auth' in raw):
+        result=('MONGO-AUTH','Atlas rejected the database credentials. Use a Database Access user (not your Atlas web login), verify its password and cluster, and URL-encode special characters. For Atlas SRV connections, retain the generated authentication settings.')
+    elif stage=='Create database indexes' and (isinstance(exc,DuplicateKeyError) or code in (11000,11001,12582)):
+        result=('MONGO-DUPLICATES','MongoDB is reachable, but the unique indexes could not be created because existing records conflict. Inspect duplicates before modifying any data. Do not delete the database.')
+    elif stage=='Create database indexes' and code in (85,86):
+        result=('MONGO-INDEX-CONFLICT','MongoDB is reachable, but an existing index has incompatible settings. Inspect the indexes and back up data before changing them.')
+    elif isinstance(exc,OperationFailure) and (code==13 or 'not authorized' in raw or 'unauthorized' in raw):
+        result=('MONGO-PERMISSION','The connected database user lacks a required permission. Grant the readWrite role on the database named in MONGODB_DATABASE, including permission to create indexes.')
+    elif any(t in raw for t in ('certificate verify failed','certificate_verify_failed','ssl handshake','tls handshake','certificate has expired')):
+        result=('MONGO-TLS','The TLS connection failed. Verify the Atlas host and cluster status, the Streamlit network allowlist, and the deployment dependencies. Do not disable certificate verification.')
+    elif any(t in raw for t in ('dns query','dns operation','dns resolution','nxdomain','nameserver','name or service not known','no such host','srv record','query name does not exist','nodename nor servname','temporary failure in name resolution')):
+        result=('MONGO-DNS','The cluster hostname or DNS/SRV resolution failed. Copy a fresh Atlas Drivers connection string and verify the cluster is active. Ensure you did not leave any host placeholders.')
+    elif isinstance(exc, (ServerSelectionTimeoutError,ConnectionFailure)):
+        result=('MONGO-NETWORK','The server was not reachable in time. Check Atlas Network Access for the Streamlit Community Cloud outbound IPs, confirm the cluster is running, and verify the hostname. An IP allowlist or TLS problem can also cause this timeout.')
+    elif isinstance(exc,ConfigurationError) or stage=='Read connection URI':
+        result=('MONGO-CONFIG','MongoDB rejected the connection configuration. Verify the URI, encoded credentials, DNS, and driver dependencies. Use the Drivers connection string supplied by Atlas.')
+    elif stage=='Create database indexes':
+        result=('MONGO-INDEX','MongoDB responded to the ping, but index initialization failed. Verify database permissions and existing indexes. Do not delete data to troubleshoot.')
+    else:
+        result=('MONGO-CONNECTION','MongoDB did not complete the connection check. Review the cluster status, Atlas Database Access, and Network Access.')
+    return MongoStartupError(stage,*result)
 
 
 @st.cache_resource(show_spinner=False)
 def connect(uri, name):
-    client=pymongo.MongoClient(uri,serverSelectionTimeoutMS=7000,connectTimeoutMS=7000,appname='BubbleSheetStudio')
-    client.admin.command('ping')
-    return configure(client[name])
+    client=None
+    stage='Read connection URI'
+    try:
+        if not uri.startswith(('mongodb://','mongodb+srv://')):
+            raise ValueError('Invalid MongoDB URI scheme')
+        client=pymongo.MongoClient(uri,serverSelectionTimeoutMS=15000,connectTimeoutMS=10000,maxPoolSize=10,appname='BubbleSheetStudio')
+        stage='Select database'
+        db=client[name]
+        stage='Ping MongoDB'
+        client.admin.command('ping')
+        stage='Create database indexes'
+        return configure(db)
+    except (PyMongoError,ValueError) as exc:
+        if client is not None:
+            try: client.close()
+            except Exception: pass
+        raise diagnose_mongo_error(exc,stage) from None
 
 
 def load_db():
-    uri=str(setting('MONGODB_URI'))
-    name=str(setting('MONGODB_DATABASE','bubble_grading'))
+    uri=str(setting('MONGODB_URI')).strip()
+    name=str(setting('MONGODB_DATABASE','bubble_grading')).strip()
     if not uri:
         st.error('MongoDB is not configured. Add MONGODB_URI to Streamlit Secrets or environment variables.')
         st.stop()
-    try: return connect(uri,name)
-    except (PyMongoError,ValueError) as exc:
-        st.error('Could not connect to MongoDB or initialize its indexes. Check the URI, network access, database permissions, and credentials. Connection details are not shown for security.')
+    try:
+        with st.spinner('Connecting to MongoDB…'):
+            return connect(uri,name)
+    except MongoStartupError as exc:
+        st.error('MongoDB startup failed')
+        st.markdown(f'**Failed step:** {exc.stage}  \n**Diagnostic code:** `{exc.code}`')
+        st.info(exc.explanation)
+        st.caption('The diagnostic is safe to share. The application never displays your MongoDB URI, raw server errors, or credentials.')
+        st.markdown('[Atlas connection troubleshooting](https://www.mongodb.com/docs/atlas/troubleshoot-connection/) · [Streamlit Community Cloud IP addresses](https://docs.streamlit.io/deploy/streamlit-community-cloud/status#ip-addresses)')
+        if st.button('Retry connection',type='primary',key='retry_mongo'):
+            st.rerun()
         st.stop()
 
 
@@ -72,7 +189,7 @@ def label_course(c): return f"{c['name']}  ·  {c['term']}"
 
 
 def get_course(db, key):
-    courses=list(db.courses.find().sort([('term',-1),('name',1)]))
+    courses=list(owned_courses(db,st.session_state['instructor_id']).sort([('term',-1),('name',1)]))
     if not courses:
         st.info('Create a course and upload its roster on the Courses & rosters page.')
         return None
@@ -100,9 +217,12 @@ def choose_column(cols, candidates, *, key, blank=True, label):
 
 
 def courses_page(db):
+    iid=st.session_state['instructor_id']
     st.header('Courses & rosters')
     st.caption('Create reusable course rosters. Import a CSV or Excel file, then map its columns.')
-    with st.expander('Create a course',expanded=db.courses.count_documents({})==0):
+    if st.session_state.get('claim_notice'): st.info(st.session_state.pop('claim_notice'))
+    legacy_migration(db,{'_id':iid})
+    with st.expander('Create a course',expanded=db.courses.count_documents({'instructor_id':iid})==0):
         with st.form('new_course',clear_on_submit=True):
             a,b=st.columns(2)
             name=a.text_input('Course name',placeholder='CHEM 121 · General Chemistry I')
@@ -111,7 +231,7 @@ def courses_page(db):
                 if not name.strip() or not term.strip(): st.error('Course name and term are required.')
                 else:
                     try:
-                        db.courses.insert_one({'name':name.strip(),'term':term.strip(),'created_at':now()})
+                        create_course(db,iid,name,term)
                         st.success('Course created.')
                     except DuplicateKeyError: st.warning('That course and term already exist.')
     c=get_course(db,'roster_course')
@@ -145,7 +265,7 @@ def courses_page(db):
             st.dataframe(pd.DataFrame(records).head(12),hide_index=True,use_container_width=True)
             st.caption(f'{len(records)} validated records. Existing IDs are updated; students missing from the upload are not deleted.')
             if st.button('Import / update roster',type='primary',key='import_'+cid):
-                upsert_roster(db,c['_id'],records)
+                upsert_roster(db,c['_id'],records,iid)
                 st.session_state['roster_notice']=f'Imported or updated {len(records)} students.'
                 st.rerun()
         except Exception as exc:
@@ -218,6 +338,7 @@ def assessments_page(db):
             if any(len(k)!=n for k in keys.values()): raise ValueError('All versions must have the same number of questions.')
             if n>len(cal['rows']): raise ValueError(f'Key has {n} questions but only {len(cal["rows"])} rows were found.')
             try:
+                require_course(db,st.session_state['instructor_id'],c['_id'])
                 db.assessments.insert_one({'course_id':c['_id'],'title':title.strip(),'keys':keys,'question_count':n,'calibration':cal,'fill_threshold':float(fill),'confidence_gap':float(gap),'created_at':now()})
                 st.success('Assessment saved. You can now grade scanned sheets.')
             except DuplicateKeyError: st.error('An assessment with this name already exists in the course. Use a distinct name.')
@@ -251,7 +372,8 @@ def queue_upload(files):
 
 def grading_page(db):
     st.header('Grade scanned sheets')
-    st.caption('Upload scans, inspect detected marks, assign each sheet to a roster student, and save the reviewed grade. Loading a new batch replaces unsaved review state.')
+    st.caption('Review the current scan, choose an ungraded student, and save. The next ungraded scan opens automatically. Use Previous or Next to navigate the batch.')
+    iid=st.session_state['instructor_id']
     a,b=st.columns(2)
     with a: c=get_course(db,'grade_course')
     if not c: return
@@ -261,6 +383,13 @@ def grading_page(db):
     students=list(db.students.find({'course_id':c['_id']}).sort('name',1))
     if not students: st.warning('Upload a roster for this course before grading.'); return
     student_map={s['student_id']:s for s in students}
+    # Query the database every rerun, including after a save or a second session saves.
+    graded_ids=set(db.grades.distinct('student_id',{'assessment_id':exam['_id']}))
+    ungraded=available_students(students,graded_ids)
+    available_map={s['student_id']:s for s in ungraded}
+    a,b=st.columns(2)
+    a.metric('Graded roster students',len(set(student_map)&graded_ids))
+    b.metric('Students remaining',len(ungraded))
     f=st.file_uploader('Upload response scans',type=['png','jpg','jpeg','tif','tiff','pdf'],accept_multiple_files=True,key='scans_'+sid,help='Each image, or each page of a PDF, is treated as one response sheet.')
     a,b=st.columns(2)
     if a.button('Load scan batch',type='primary',disabled=not f,key='load_'+sid):
@@ -274,12 +403,31 @@ def grading_page(db):
         st.session_state.pop(qkey,None); st.rerun()
     queue=st.session_state.get(qkey,[])
     if not queue: return
-    total=len(queue); done=sum(item['saved'] for item in queue)
+    total=len(queue); done=sum(bool(item.get('saved')) for item in queue)
     st.progress(done/total,text=f'{done} of {total} sheets saved')
+    if done==total: st.success('All sheets in this batch have been graded. Use Previous to inspect saved grades.')
+    if not ungraded: st.success('Every student in this roster has a saved grade for this assessment.')
+    notice_key='grade_notice_'+sid
+    if st.session_state.get(notice_key): st.success(st.session_state.pop(notice_key))
     run=st.session_state.get('run_'+sid,0)
-    idx=st.selectbox('Response sheet',range(total),format_func=lambda i:('✓ ' if queue[i]['saved'] else '')+f'{i+1}. {queue[i]["name"]}',key=f'page_{sid}_{run}')
+    page_key=f'page_{sid}_{run}'
+    pending_key=f'pending_page_{sid}_{run}'
+    if pending_key in st.session_state:
+        st.session_state[page_key]=st.session_state.pop(pending_key)
+    idx=st.selectbox('Response sheet',range(total),format_func=lambda i:('✓ ' if queue[i].get('saved') else '')+f'{i+1}. {queue[i]["name"]}',key=page_key)
+    a,m,b=st.columns([1,2,1])
+    a.button('← Previous',key='prev_'+page_key,disabled=idx==0,on_click=lambda:st.session_state.__setitem__(page_key,idx-1),use_container_width=True)
+    m.caption(f'Sheet {idx+1} of {total}')
+    b.button('Next →',key='next_'+page_key,disabled=idx==total-1,on_click=lambda:st.session_state.__setitem__(page_key,idx+1),use_container_width=True)
     item=queue[idx]
-    widget=f'{sid}_{run}_{idx}'
+    # A new view token makes widget defaults reliable after navigating away and back.
+    active_key=f'active_{sid}_{run}'
+    nonce_key=f'view_{sid}_{run}'
+    if st.session_state.get(active_key)!=idx:
+        st.session_state[active_key]=idx
+        st.session_state[nonce_key]=st.session_state.get(nonce_key,0)+1
+        item.pop('editor_base',None)
+    widget=f'{sid}_{run}_{idx}_{st.session_state.get(nonce_key,0)}'
     if 'read' not in item:
         try:
             auto,roi=read_scan(item['data'],exam['calibration'],exam['question_count'],exam['fill_threshold'],exam['confidence_gap'])
@@ -288,12 +436,32 @@ def grading_page(db):
             item['read']={'answers':[None]*exam['question_count'],'flags':[True]*exam['question_count'],'ratios':[[0.]*5 for _ in range(exam['question_count'])]}
             item['manual']=True; item['reason']=str(exc)[:160]
     reading=item['read']
-    if item['saved']: st.success('This response has been saved. You can explicitly replace the existing student grade if needed.')
+    saved_id=item.get('saved_student_id') if item.get('saved') else None
+    saved_grade=db.grades.find_one({'assessment_id':exam['_id'],'student_id':saved_id}) if saved_id else None
+    if item.get('saved') and not saved_grade:
+        # A removed or inconsistent grade must not silently keep a sheet marked complete.
+        item['saved']=False; saved_id=None
     a,b=st.columns(2)
-    suggested=match_student(item['filename'],students) if item['page'] is None else None
-    options=[None,*student_map]
-    student_id=a.selectbox('Roster student',options,index=options.index(suggested) if suggested in student_map else 0,format_func=lambda x:'Select a student…' if x is None else f'{student_map[x]["name"]} · {x}',key='student_'+widget)
-    version=b.selectbox('Answer-key version',list(exam['keys']),key='grade_version_'+widget)
+    if saved_grade:
+        st.info('This sheet is already graded. The saved student is locked to this sheet; you may review or explicitly update the grade.')
+        student_id=a.selectbox('Roster student',[saved_id],format_func=lambda x:f'{student_map.get(x,{}).get("name",saved_grade["student_name"])} · {x} (graded)',disabled=True,key='student_'+widget)
+        # Use the saved grade (or the unsaved edits made during a previous visit).
+        default_version=item.get('draft_version',saved_grade['version'])
+        default_answers=item.get('draft_answers',saved_grade['answers'])
+    else:
+        suggested=match_student(item['filename'],students) if item['page'] is None else None
+        old=item.get('draft_student_id')
+        selected=old if old in available_map else (suggested if 'draft_student_id' not in item and suggested in available_map else None)
+        options=[None,*available_map]
+        student_id=a.selectbox('Roster student',options,index=options.index(selected),format_func=lambda x:'Select an ungraded student…' if x is None else f'{available_map[x]["name"]} · {x}',key='student_'+widget)
+        if suggested in graded_ids: a.caption('The filename matches an already-graded student; that student is not available for a new grade.')
+        if old is not None and old not in available_map: a.warning('The previously assigned student now has a grade. Select another student.')
+        item['draft_student_id']=student_id
+        default_version=item.get('draft_version',next(iter(exam['keys'])))
+        default_answers=item.get('draft_answers',reading['answers'])
+    versions=list(exam['keys'])
+    version=b.selectbox('Answer-key version',versions,index=versions.index(default_version) if default_version in versions else 0,key='grade_version_'+widget)
+    item['draft_version']=version
     n=exam['question_count']
     scan_col,control_col=st.columns([1.1,1])
     readable=True
@@ -306,36 +474,45 @@ def grading_page(db):
                 readable=False
                 st.error('Image is unreadable; do not save a grade from this file.')
         else:
-            st.caption('Green: selected response · orange: low confidence · blue: other bubbles')
+            st.caption('Green: detected mark · orange: low confidence · blue: other bubbles')
             st.image(annotate(decode_image(item['roi_png']),exam['calibration']['rows'][:n],reading['answers'],reading['flags']),use_container_width=True)
     with control_col:
         st.subheader('Review responses')
         alerts=sum(reading['flags'])
         if alerts: st.warning(f'{alerts} of {n} questions need attention. Inspect the scan and correct the response column.')
         else: st.success('No low-confidence flags. Review detections before saving.')
+        # Freeze the base for this widget visit; persist returned draft answers separately.
+        if 'editor_base' not in item: item['editor_base']=list(default_answers)
         rows=[]
         for i in range(n):
             ratios=sorted(reading['ratios'][i],reverse=True)
-            rows.append({'Question':i+1,'Detected':reading['answers'][i] or 'Blank','Response':reading['answers'][i] or 'Blank','Review':'Check' if reading['flags'][i] else 'OK','Top fill':round(ratios[0],3),'Gap':round(ratios[0]-ratios[1],3)})
+            rows.append({'Question':i+1,'Detected':reading['answers'][i] or 'Blank','Response':item['editor_base'][i] or 'Blank','Review':'Check' if reading['flags'][i] else 'OK','Top fill':round(ratios[0],3),'Gap':round(ratios[0]-ratios[1],3)})
         edited=st.data_editor(pd.DataFrame(rows),hide_index=True,use_container_width=True,height=min(700,38*(n+1)+4),key='review_'+widget,disabled=['Question','Detected','Review','Top fill','Gap'],column_config={'Response':st.column_config.SelectboxColumn('Response',options=['Blank',*CHOICES],required=True),'Top fill':st.column_config.NumberColumn(format='%.3f'),'Gap':st.column_config.NumberColumn(format='%.3f')})
         answers=[None if a=='Blank' or pd.isna(a) else str(a) for a in edited['Response']]
+        item['draft_answers']=answers
         result=score(answers,exam['keys'][version])
         a,b,d=st.columns(3)
         a.metric('Score',f"{result['score']}/{result['max_points']}"); b.metric('Percent',f"{result['percent']:.2f}%"); d.metric('Corrections',sum(x!=y for x,y in zip(answers,reading['answers'])))
         review_hash=hashlib.sha256(repr((student_id,version,answers)).encode()).hexdigest()[:16]
         review=st.checkbox('I reviewed the scan, student, key version, and all responses.',key='checked_'+widget+'_'+review_hash)
-        exists=db.grades.find_one({'assessment_id':exam['_id'],'student_id':student_id}) if student_id else None
-        replace=False
-        if exists:
-            st.warning(f"This student already has a saved grade ({exists['score']}/{exists['max_points']}).")
-            replace=st.checkbox('Replace the existing grade',key='replace_'+widget+'_'+student_id)
-        if st.button('Save reviewed grade',type='primary',key='save_'+widget,disabled=not readable or not student_id or not review or (bool(exists) and not replace)):
+        replacing=bool(saved_grade)
+        authorize=st.checkbox('Replace this saved grade with the reviewed responses',key='replace_'+widget) if replacing else True
+        # For normal grading, already-graded students cannot be selected or overwritten.
+        can_save=readable and student_id in student_map and review and authorize and (replacing or student_id in available_map)
+        if st.button('Update saved grade' if replacing else 'Save reviewed grade',type='primary',key='save_'+widget,disabled=not can_save):
             record={**result,'answers':answers,'automatic_answers':reading['answers'],'low_confidence':reading['flags'],'fill_ratios':reading['ratios'],'answer_key':exam['keys'][version],'corrected_questions':[i+1 for i,(x,y) in enumerate(zip(answers,reading['answers'])) if x!=y],'source_name':item['name'],'source_sha256':item['hash'],'manual_entry':item['manual'],'reviewed':True}
             try:
-                save_grade(db,exam,student_map[student_id],version,record,replace=replace)
-                item['saved']=True
+                save_grade(db,exam,student_map[student_id],version,record,iid,replace=replacing)
+                item['saved']=True; item['saved_student_id']=student_id
+                item['draft_answers']=list(answers); item['draft_version']=version
+                st.session_state[notice_key]=f"Saved {student_map[student_id]['name']}: {result['score']}/{result['max_points']}."
+                next_idx=next_ungraded_index(queue,idx)
+                st.session_state[pending_key]=next_idx
+                # Refresh saved/default answers and review consent even if this was the last sheet.
+                st.session_state.pop(active_key,None)
                 st.rerun()
-            except ValueError as exc: st.error(str(exc))
+            except ValueError as exc:
+                st.error(str(exc))
 
 
 def results_page(db):
@@ -380,12 +557,16 @@ def results_page(db):
 
 
 def main():
-    authenticate()
     db=load_db()
+    try:
+        account=authenticate(db)
+    except PyMongoError:
+        st.error('Unable to access instructor accounts. Check the database connection and retry.')
+        st.stop()
     t,logout=st.columns([5,1])
     with t:
         st.title('BubbleSheet Studio')
-        st.caption('Instructor workspace')
+        st.caption(f"Instructor workspace · {account['name']} ({account['email']})")
     with logout:
         if st.button('Sign out',use_container_width=True):
             st.session_state.clear(); st.rerun()
