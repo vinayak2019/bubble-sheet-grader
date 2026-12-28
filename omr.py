@@ -2,6 +2,8 @@
 from __future__ import annotations
 import cv2
 import numpy as np
+from studio_template import (FORM_ID, PAGE_WIDTH, PAGE_HEIGHT, RADIUS, VERSION_CENTERS,
+                             ORIENTATION_RECT, question_centers, PNG_PATH)
 
 CHOICES = 'ABCDE'
 WIDTH = 1700
@@ -23,7 +25,7 @@ def normalize(img: np.ndarray) -> np.ndarray:
     return cv2.resize(img, (WIDTH, round(h * WIDTH / w)), interpolation=cv2.INTER_AREA if w > WIDTH else cv2.INTER_CUBIC)
 
 
-def markers(gray: np.ndarray):
+def markers(gray: np.ndarray, required_kind=None):
     """Find one triangle or one solid square in each of four corner regions."""
     h, w = gray.shape
     blur = cv2.GaussianBlur(gray, (5, 5), 0)
@@ -38,6 +40,7 @@ def markers(gray: np.ndarray):
         return None
 
     for kind, image in [('triangle', triangles), ('square', squares)]:
+        if required_kind and kind!=required_kind: continue
         found = {}
         contours, _ = cv2.findContours(image, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         for c in contours:
@@ -98,22 +101,81 @@ def calibration(data: bytes, columns=4, min_bubble=15, max_bubble=50, padding=10
     return cal, annotate(img[y0:y1,x0:x1],rows,[None]*len(rows),[False]*len(rows))
 
 
-def annotate(roi, rows, answers, flags):
+def builtin_calibration():
+    """Use the immutable vector form geometry, not guesses from contour detection."""
+    img=normalize(decode_image(PNG_PATH.read_bytes()))
+    gray=cv2.cvtColor(img,cv2.COLOR_BGR2GRAY)
+    kind,centers,_=markers(gray,required_kind='square')
+    h,w=gray.shape
+    sx,sy=w/PAGE_WIDTH,h/PAGE_HEIGHT
+    def box(pt):
+        x,y=pt; pad=RADIUS+1.0
+        x0,y0=round((x-pad)*sx),round((y-pad)*sy)
+        x1,y1=round((x+pad)*sx),round((y+pad)*sy)
+        return [int(x0),int(y0),int(x1-x0),int(y1-y0)]
+    rows=[[box(pt) for pt in row] for row in question_centers()]
+    version_row=[box(pt) for pt in VERSION_CENTERS]
+    x0,y0,x1,y1=ORIENTATION_RECT
+    orient=[round(x0*sx),round(y0*sy),round(x1*sx),round(y1*sy)]
+    cal={'algorithm':'studio-letter-v1','format_id':FORM_ID,'width':w,'height':h,
+         'marker_type':kind,'centers':centers,'roi':[0,0,w,h],'rows':rows,
+         'version_row':version_row,'orientation_bounds':orient,'columns':4}
+    return cal,cv2.cvtColor(img,cv2.COLOR_BGR2RGB)
+
+
+def studio_bubble_fill(gray, box):
+    """Measure dark ink/pencil in the circle interior, excluding the printed rim.
+
+    A small local paper estimate compensates for gray scans and uneven lighting.
+    """
+    x,y,w,h=box
+    pad=max(3,round(min(w,h)*.2))
+    x0,y0=max(0,x-pad),max(0,y-pad)
+    x1,y1=min(gray.shape[1],x+w+pad),min(gray.shape[0],y+h+pad)
+    patch=gray[y0:y1,x0:x1]
+    if patch.size==0: raise ValueError('Bubble lies outside aligned scan.')
+    paper=float(np.percentile(patch,90))
+    if paper<80: raise ValueError('The scan is too dark near a response bubble.')
+    cx,cy=x+(w-1)/2,y+(h-1)/2
+    yy,xx=np.ogrid[y0:y1,x0:x1]
+    # The full box contains the rim and margin. Only the central circle is sampled.
+    radius=min(w,h)*.31
+    mask=(xx-cx)**2+(yy-cy)**2<=radius**2
+    if not mask.any(): raise ValueError('Bubble sample is empty.')
+    threshold=paper-max(27.,paper*.11)
+    return float(np.mean(patch[mask]<threshold))
+
+
+def decide(values, fill, gap):
+    order=np.argsort(values)
+    i,j=int(order[-1]),int(order[-2])
+    top,second=values[i],values[j]
+    return (CHOICES[i] if top>fill else None,
+            bool(top<=fill or top-second<gap or second>fill))
+
+
+def annotate(roi, rows, answers, flags, *, draw_numbers=True, version_row=None, version=None, version_flag=False):
     vis=roi.copy()
     for q,row in enumerate(rows):
         selected=answers[q] if q<len(answers) else None
         for k,(x,y,w,h) in enumerate(row):
             color=(0,155,0) if selected==CHOICES[k] else ((0,140,255) if flags[q] else (210,125,20))
             cv2.rectangle(vis,(x,y),(x+w,y+h),color,2)
-        x,y,_,_=row[0]
-        cv2.putText(vis,str(q+1),(max(0,x-32),y+17),cv2.FONT_HERSHEY_SIMPLEX,.5,(90,45,10),1,cv2.LINE_AA)
+        if draw_numbers:
+            x,y,_,_=row[0]
+            cv2.putText(vis,str(q+1),(max(0,x-32),y+17),cv2.FONT_HERSHEY_SIMPLEX,.5,(90,45,10),1,cv2.LINE_AA)
+    if version_row:
+        for k,(x,y,w,h) in enumerate(version_row):
+            color=(0,155,0) if version==CHOICES[k] else ((0,140,255) if version_flag else (210,125,20))
+            cv2.rectangle(vis,(x,y),(x+w,y+h),color,2)
     return cv2.cvtColor(vis,cv2.COLOR_BGR2RGB)
 
 
 def read_scan(data: bytes, cal: dict, n: int, fill=.20, gap=.03):
     if n < 1 or n > len(cal['rows']): raise ValueError('Answer key exceeds calibrated rows.')
     img=normalize(decode_image(data))
-    kind, centers, _ = markers(cv2.cvtColor(img,cv2.COLOR_BGR2GRAY))
+    studio=cal.get('algorithm')=='studio-letter-v1'
+    kind, centers, _ = markers(cv2.cvtColor(img,cv2.COLOR_BGR2GRAY),required_kind='square' if studio else None)
     if kind != cal['marker_type']:
         raise ValueError('Scan marker type differs from the calibrated template.')
     transform=cv2.getPerspectiveTransform(np.float32(centers),np.float32(cal['centers']))
@@ -123,6 +185,20 @@ def read_scan(data: bytes, cal: dict, n: int, fill=.20, gap=.03):
     x0,y0,x1,y1=cal['roi']
     roi=warped[y0:y1,x0:x1]
     gray=cv2.cvtColor(roi,cv2.COLOR_BGR2GRAY)
+    if studio:
+        ox0,oy0,ox1,oy1=cal['orientation_bounds']
+        patch=gray[oy0+2:oy1-2,ox0+1:ox1-1]
+        if patch.size==0 or float(np.mean(patch<100))<.60:
+            raise ValueError('Studio form orientation mark not found. Check that the correct form is scanned upright, with all four corner markers intact.')
+        answers,flags,ratios=[],[],[]
+        for row in cal['rows'][:n]:
+            vals=[studio_bubble_fill(gray,b) for b in row]
+            answer,flag=decide(vals,fill,gap)
+            answers.append(answer);flags.append(flag);ratios.append(vals)
+        vr=[studio_bubble_fill(gray,b) for b in cal['version_row']]
+        ver,vflag=decide(vr,fill,gap)
+        return {'answers':answers,'flags':flags,'ratios':ratios,'version':None if vflag else ver,
+                'version_flag':vflag,'version_ratios':vr},roi
     thresh=cv2.adaptiveThreshold(cv2.GaussianBlur(gray,(5,5),0),255,cv2.ADAPTIVE_THRESH_MEAN_C,cv2.THRESH_BINARY_INV,11,2)
     answers, flags, ratios = [],[],[]
     for row_i,row in enumerate(cal['rows'][:n]):

@@ -16,7 +16,8 @@ from database import (configure, now, save_grade, upsert_roster, owned_courses, 
                       require_course, claim_legacy_courses, available_students, next_ungraded_index)
 from accounts import register_instructor, authenticate_instructor, secret_matches
 from inputs import export_safe, parse_key, pdf_pages, read_roster, roster_records
-from omr import CHOICES, annotate, calibration, decode_image, read_scan, score
+from omr import CHOICES, annotate, calibration, builtin_calibration, decode_image, read_scan, score
+from studio_template import FORM_ID, PDF_PATH
 
 st.set_page_config(page_title='BubbleSheet Studio', page_icon='📝', layout='wide')
 st.markdown('''<style>
@@ -294,36 +295,62 @@ def assessments_page(db):
     keyfile=b.file_uploader('Answer-key JSON (optional)',type=['json'],key='keyfile_'+cid)
     raw=st.text_area('Primary answer key',placeholder='A B C D E A C B ...',key='key_'+cid,help='Paste A–E separated by spaces/commas, or a JSON list. An uploaded JSON overrides this text.')
     extra=st.text_area('Additional versions (optional, one per line)',placeholder='B: D C B A E ...\nC: A E D B C ...',key='extra_'+cid)
-    template=st.file_uploader('Blank answer sheet (one page)',type=['png','jpg','jpeg','tif','tiff','pdf'],key='template_'+cid)
+    source=st.radio('Answer sheet template',['BubbleSheet Studio · 100 questions','Upload a custom blank sheet'],horizontal=True,key='template_source_'+cid)
+    built_in=source.startswith('BubbleSheet Studio')
+    template=None
+    if built_in:
+        st.download_button('Download the printable 100-question PDF',PDF_PATH.read_bytes(),file_name=PDF_PATH.name,mime='application/pdf',key='download_studio_'+cid)
+        st.caption('US Letter, portrait, print at Actual size (100%). The form is pre-calibrated. Use the first N questions for an assessment with N answers.')
+    else:
+        template=st.file_uploader('Blank answer sheet (one page)',type=['png','jpg','jpeg','tif','tiff','pdf'],key='template_'+cid)
     with st.expander('Template calibration and confidence settings'):
-        a,b,d=st.columns(3)
-        ncol=a.number_input('Question columns',1,6,4,1,key='cols_'+cid)
-        minb=b.number_input('Minimum bubble width (normalized px)',8,60,15,1,key='min_'+cid)
-        maxb=d.number_input('Maximum bubble width (normalized px)',10,100,50,1,key='max_'+cid)
+        if not built_in:
+            a,b,d=st.columns(3)
+            ncol=a.number_input('Question columns',1,6,4,1,key='cols_'+cid)
+            minb=b.number_input('Minimum bubble width (normalized px)',8,60,15,1,key='min_'+cid)
+            maxb=d.number_input('Maximum bubble width (normalized px)',10,100,50,1,key='max_'+cid)
+        else:
+            ncol,minb,maxb=4,15,50
+            st.caption('Fixed geometry: 100 questions, A-E choices and A-E version bubbles. No manual marker or bubble-width calibration.')
         a,b=st.columns(2)
-        fill=a.slider('Net fill threshold',.05,.8,.20,.01,key='fill_'+cid,help='Amount of extra dark fill beyond the blank template outline.')
+        fill=a.slider('Net fill threshold',.05,.8,.20,.01,key='fill_'+cid,help='For Studio forms, the fraction of the bubble interior marked dark. For custom templates, extra dark fill beyond the blank template outline.')
         gap=b.slider('Confidence gap',.00,.30,.03,.01,key='gap_'+cid)
-    if not template: return
+    if not built_in and not template: return
     try:
-        if int(minb)>int(maxb): raise ValueError('Minimum bubble width must not exceed maximum.')
-        data=template.getvalue()
-        if len(data)>20*1024*1024: raise ValueError('Template exceeds 20 MB.')
-        if template.name.lower().endswith('.pdf'):
-            data=next(pdf_pages(data,max_pages=1))[1]
-        signature=hashlib.sha256(data).hexdigest()+f':{ncol}:{minb}:{maxb}'
-        ckey='calibrated_'+cid
-        if st.session_state.get(ckey,{}).get('signature')!=signature:
-            with st.spinner('Detecting marker positions and answer rows…'):
-                cal,preview=calibration(data,int(ncol),int(minb),int(maxb))
-            st.session_state[ckey]={'signature':signature,'cal':cal,'preview':preview}
-        current=st.session_state[ckey]; cal=current['cal']; preview=current['preview']
-        st.success(f"Detected {len(cal['rows'])} five-choice rows, numbered in column-major order.")
-        st.image(preview,caption='Calibration preview · verify that each row number matches the printed sheet.',use_container_width=True)
-        confirm=st.checkbox('I verified the detected row numbering and bubble positions.',key='cal_confirm_'+cid+'_'+signature[:12])
+        if built_in:
+            signature=FORM_ID
+            ckey='calibrated_'+cid
+            if st.session_state.get(ckey,{}).get('signature')!=signature:
+                cal,preview=builtin_calibration()
+                st.session_state[ckey]={'signature':signature,'cal':cal,'preview':preview}
+            current=st.session_state[ckey];cal=current['cal'];preview=current['preview']
+            st.success('Built-in Studio form ready: 100 questions and a separate test-version row.')
+            with st.expander('View printable sheet'):
+                st.image(preview,caption='Original BubbleSheet Studio form.',use_container_width=True)
+            confirm=True
+        else:
+            if int(minb)>int(maxb): raise ValueError('Minimum bubble width must not exceed maximum.')
+            data=template.getvalue()
+            if len(data)>20*1024*1024: raise ValueError('Template exceeds 20 MB.')
+            if template.name.lower().endswith('.pdf'):
+                data=next(pdf_pages(data,max_pages=1))[1]
+            signature=hashlib.sha256(data).hexdigest()+f':{ncol}:{minb}:{maxb}'
+            ckey='calibrated_'+cid
+            if st.session_state.get(ckey,{}).get('signature')!=signature:
+                with st.spinner('Detecting marker positions and answer rows…'):
+                    cal,preview=calibration(data,int(ncol),int(minb),int(maxb))
+                st.session_state[ckey]={'signature':signature,'cal':cal,'preview':preview}
+            current=st.session_state[ckey]; cal=current['cal']; preview=current['preview']
+            st.success(f"Detected {len(cal['rows'])} five-choice rows, numbered in column-major order.")
+            st.image(preview,caption='Calibration preview · verify that each row number matches the printed sheet.',use_container_width=True)
+            confirm=st.checkbox('I verified the detected row numbering and bubble positions.',key='cal_confirm_'+cid+'_'+signature[:12])
         if st.button('Save assessment',type='primary',disabled=not confirm,key='create_exam_'+cid):
             if not title.strip() or not version.strip(): raise ValueError('Assessment and version names are required.')
             def version_name(value):
                 v=value.strip()
+                if built_in:
+                    v=v.upper()
+                    if v not in list(CHOICES): raise ValueError('The Studio form supports version labels A, B, C, D or E only.')
                 if not re.fullmatch(r'[A-Za-z0-9 _-]{1,30}',v): raise ValueError('Version names must be 1–30 letters, numbers, spaces, underscores or hyphens.')
                 return v
             keys={version_name(version):parse_key(keyfile.getvalue().decode('utf-8-sig') if keyfile else raw)}
@@ -339,7 +366,7 @@ def assessments_page(db):
             if n>len(cal['rows']): raise ValueError(f'Key has {n} questions but only {len(cal["rows"])} rows were found.')
             try:
                 require_course(db,st.session_state['instructor_id'],c['_id'])
-                db.assessments.insert_one({'course_id':c['_id'],'title':title.strip(),'keys':keys,'question_count':n,'calibration':cal,'fill_threshold':float(fill),'confidence_gap':float(gap),'created_at':now()})
+                db.assessments.insert_one({'course_id':c['_id'],'title':title.strip(),'keys':keys,'question_count':n,'calibration':cal,'template_id':cal.get('format_id','custom'),'fill_threshold':float(fill),'confidence_gap':float(gap),'created_at':now()})
                 st.success('Assessment saved. You can now grade scanned sheets.')
             except DuplicateKeyError: st.error('An assessment with this name already exists in the course. Use a distinct name.')
     except (ValueError,RuntimeError,cv2.error,UnicodeError) as exc:
@@ -436,6 +463,7 @@ def grading_page(db):
             item['read']={'answers':[None]*exam['question_count'],'flags':[True]*exam['question_count'],'ratios':[[0.]*5 for _ in range(exam['question_count'])]}
             item['manual']=True; item['reason']=str(exc)[:160]
     reading=item['read']
+    studio_form=exam['calibration'].get('algorithm')=='studio-letter-v1'
     saved_id=item.get('saved_student_id') if item.get('saved') else None
     saved_grade=db.grades.find_one({'assessment_id':exam['_id'],'student_id':saved_id}) if saved_id else None
     if item.get('saved') and not saved_grade:
@@ -457,10 +485,26 @@ def grading_page(db):
         if suggested in graded_ids: a.caption('The filename matches an already-graded student; that student is not available for a new grade.')
         if old is not None and old not in available_map: a.warning('The previously assigned student now has a grade. Select another student.')
         item['draft_student_id']=student_id
-        default_version=item.get('draft_version',next(iter(exam['keys'])))
+        if studio_form:
+            detected_version=reading.get('version')
+            auto_default=detected_version if detected_version in exam['keys'] else (next(iter(exam['keys'])) if len(exam['keys'])==1 and detected_version is None else None)
+            default_version=item.get('draft_version',auto_default)
+        else:
+            default_version=item.get('draft_version',next(iter(exam['keys'])))
         default_answers=item.get('draft_answers',reading['answers'])
     versions=list(exam['keys'])
-    version=b.selectbox('Answer-key version',versions,index=versions.index(default_version) if default_version in versions else 0,key='grade_version_'+widget)
+    version_options=[None,*versions] if studio_form and not saved_grade else versions
+    version=b.selectbox('Answer-key version',version_options,index=version_options.index(default_version) if default_version in version_options else 0,format_func=lambda v:'Select a version…' if v is None else v,key='grade_version_'+widget)
+    if studio_form:
+        detected=reading.get('version')
+        if detected in exam['keys']:
+            b.caption(f'Detected version {detected} from the sheet. Verify the selection before saving.')
+        elif detected is not None:
+            b.warning(f'Detected version {detected}, which is not configured for this assessment. Select the appropriate key manually.')
+        elif len(versions)>1:
+            b.warning('Version mark is blank, ambiguous or unreadable. Select the correct key manually.')
+        else:
+            b.caption('No confident version mark; only one configured key. Verify before saving.')
     item['draft_version']=version
     n=exam['question_count']
     scan_col,control_col=st.columns([1.1,1])
@@ -475,7 +519,7 @@ def grading_page(db):
                 st.error('Image is unreadable; do not save a grade from this file.')
         else:
             st.caption('Green: detected mark · orange: low confidence · blue: other bubbles')
-            st.image(annotate(decode_image(item['roi_png']),exam['calibration']['rows'][:n],reading['answers'],reading['flags']),use_container_width=True)
+            st.image(annotate(decode_image(item['roi_png']),exam['calibration']['rows'][:n],reading['answers'],reading['flags'],draw_numbers=not studio_form,version_row=exam['calibration'].get('version_row'),version=reading.get('version'),version_flag=reading.get('version_flag',True)),use_container_width=True)
     with control_col:
         st.subheader('Review responses')
         alerts=sum(reading['flags'])
@@ -490,17 +534,22 @@ def grading_page(db):
         edited=st.data_editor(pd.DataFrame(rows),hide_index=True,use_container_width=True,height=min(700,38*(n+1)+4),key='review_'+widget,disabled=['Question','Detected','Review','Top fill','Gap'],column_config={'Response':st.column_config.SelectboxColumn('Response',options=['Blank',*CHOICES],required=True),'Top fill':st.column_config.NumberColumn(format='%.3f'),'Gap':st.column_config.NumberColumn(format='%.3f')})
         answers=[None if a=='Blank' or pd.isna(a) else str(a) for a in edited['Response']]
         item['draft_answers']=answers
-        result=score(answers,exam['keys'][version])
+        result=score(answers,exam['keys'][version]) if version in exam['keys'] else None
         a,b,d=st.columns(3)
-        a.metric('Score',f"{result['score']}/{result['max_points']}"); b.metric('Percent',f"{result['percent']:.2f}%"); d.metric('Corrections',sum(x!=y for x,y in zip(answers,reading['answers'])))
+        a.metric('Score',f"{result['score']}/{result['max_points']}" if result is not None else '—')
+        b.metric('Percent',f"{result['percent']:.2f}%" if result is not None else '—')
+        d.metric('Corrections',sum(x!=y for x,y in zip(answers,reading['answers'])))
+        if result is None: st.info('Select an answer-key version to calculate the score.')
         review_hash=hashlib.sha256(repr((student_id,version,answers)).encode()).hexdigest()[:16]
         review=st.checkbox('I reviewed the scan, student, key version, and all responses.',key='checked_'+widget+'_'+review_hash)
         replacing=bool(saved_grade)
         authorize=st.checkbox('Replace this saved grade with the reviewed responses',key='replace_'+widget) if replacing else True
         # For normal grading, already-graded students cannot be selected or overwritten.
-        can_save=readable and student_id in student_map and review and authorize and (replacing or student_id in available_map)
+        can_save=readable and result is not None and student_id in student_map and review and authorize and (replacing or student_id in available_map)
         if st.button('Update saved grade' if replacing else 'Save reviewed grade',type='primary',key='save_'+widget,disabled=not can_save):
             record={**result,'answers':answers,'automatic_answers':reading['answers'],'low_confidence':reading['flags'],'fill_ratios':reading['ratios'],'answer_key':exam['keys'][version],'corrected_questions':[i+1 for i,(x,y) in enumerate(zip(answers,reading['answers'])) if x!=y],'source_name':item['name'],'source_sha256':item['hash'],'manual_entry':item['manual'],'reviewed':True}
+            if studio_form:
+                record.update({'automatic_version':reading.get('version'),'version_low_confidence':reading.get('version_flag',True),'version_fill_ratios':reading.get('version_ratios',[])})
             try:
                 save_grade(db,exam,student_map[student_id],version,record,iid,replace=replacing)
                 item['saved']=True; item['saved_student_id']=student_id
